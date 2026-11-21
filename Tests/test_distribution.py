@@ -24,7 +24,7 @@ class DistributionTests(unittest.TestCase):
     def test_names_bind_version_and_architecture(self):
         info = {'CFBundleShortVersionString': '1.2.3-beta.1', 'LSMinimumSystemVersion': '14.0'}
         for arch in ('arm64', 'x86_64'):
-            self.assertEqual(d.metadata(info, arch)['stem'], 'libvpn-1.2.3-beta.1-' + arch)
+            self.assertEqual(d.metadata(info, arch)['stem'], 'libvpn-1.2.3-beta.1-macos-' + arch)
         for invalid in ('../other', '1.0\ncommand', '1/2', ''):
             with self.assertRaises(ValueError): d.metadata(dict(info, CFBundleShortVersionString=invalid), 'arm64')
         with self.assertRaises(ValueError): d.metadata(info, 'unknown')

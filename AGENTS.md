@@ -35,5 +35,6 @@
 - Keep README files concise and user-facing. Preserve licenses, third-party notices and asset attribution.
 - Use synthetic fixtures. Never commit credentials, account data, private profiles, databases, local diagnostics, dependencies or build products.
 - Keep one commit per version on `main`, named `vX.Y.Z`, with the matching version tag. Do not invent versions for repository maintenance.
+- `.github/workflows/ci.yml` runs `Checks` and `Build · macOS <arch>` on every push and pull request. On `main` it also runs `Sign` (the `release-signing` environment secret, no approval gate), `Package · macOS <arch>` and `Draft release`, which creates the draft `libvpn vX.Y.Z` of `VERSION` or replaces its assets and target commit. It never publishes or tags; publishing the draft creates the tag, and later pushes of a published version only report a notice. Release assets are `libvpn-<version>-macos-<arch>.*` plus `SHA256SUMS`.
 - Published history, tags and assets may be replaced only with explicit owner authorization. Report source checks, builds, publication and deployed behavior separately.
 - Keep deployment mirrors on the same reviewed source commit. A Git push does not authorize deployment or installation.

@@ -37,7 +37,7 @@ def metadata(info=None, architecture=None):
         raise ValueError('Unsupported build architecture')
     return {'version': version, 'architecture': architecture,
             'minimumMacOS': info['LSMinimumSystemVersion'],
-            'stem': 'libvpn-' + version + '-' + architecture}
+            'stem': 'libvpn-' + version + '-macos-' + architecture}
 
 
 def checksum(path):

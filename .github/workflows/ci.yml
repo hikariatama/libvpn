@@ -1,3 +1,9 @@
+# Checks and builds every push and pull request on GitHub-hosted runners.
+# On main (push or manual run) the same build is signed and the draft release vX.Y.Z of VERSION is created, or its
+# assets and target commit are replaced if the draft exists; its title and notes stay as edited. Once that version is
+# published, main runs only report a notice until VERSION changes. Signing uses the FENNEC_PROTECTED_UPDATE_KEY secret
+# of the release-signing environment without an approval gate. The workflow never publishes a release and never
+# creates a tag; publishing the draft (which creates the tag) stays manual.
 name: CI
 
 on:
@@ -11,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: true
 
 defaults:
@@ -19,49 +25,72 @@ defaults:
     shell: bash
 
 jobs:
-  secrets:
-    name: Secrets
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install checksum-pinned Gitleaks
-        run: |
-          curl --fail --silent --show-error --location \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
-            --output "$RUNNER_TEMP/gitleaks.tar.gz"
-          printf '%s  %s\n' \
-            551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb \
-            "$RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check -
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
-      - name: Scan complete Git history
-        run: python3 scripts/check-secrets.py all --gitleaks "$RUNNER_TEMP/gitleaks"
-      - name: Test secret detection and draft release lifecycle
-        run: GITLEAKS_BINARY="$RUNNER_TEMP/gitleaks" python3 -m unittest discover -s scripts -p 'test_*.py'
-
-  check:
+  checks:
     name: Checks
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 25
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+      version: ${{ steps.release.outputs.version }}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Check out sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Decide whether this run drafts a release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION must be X.Y.Z"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          release=false
+          if [[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
+            tag="v$version"
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq ".[] | select(.tag_name == \"$tag\" and (.draft | not)) | .id" | wc -l | tr -d ' ')
+            if [[ "$published" != 0 ]]; then
+              echo "::notice::$tag is already published; bump VERSION to release this commit"
+            elif [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "map(select(.ref == \"refs/tags/$tag\")) | length")" != 0 ]]; then
+              echo "::error::tag $tag exists without a published release"; exit 1
+            else
+              release=true
+            fi
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+      - name: Install checksum-pinned Gitleaks
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_darwin_arm64.tar.gz \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          printf '%s  %s\n' \
+            b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5 \
+            "$RUNNER_TEMP/gitleaks.tar.gz" | shasum -a 256 --check -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Scan complete Git history
+        run: python3 scripts/check-secrets.py all --gitleaks "$RUNNER_TEMP/gitleaks"
+
+      - name: Test secret detection and draft release lifecycle
+        run: GITLEAKS_BINARY="$RUNNER_TEMP/gitleaks" python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: Run tests
         run: ./test.sh
+
       - name: Check source tree
         run: git diff --exit-code
 
   build:
     name: Build · macOS ${{ matrix.arch }}
-    needs: [check, secrets]
+    needs: checks
     strategy:
       fail-fast: false
       matrix:
@@ -71,11 +100,12 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       FENNEC_BUILD_PYTHON: python3
       EXPECTED_ARCH: ${{ matrix.arch }}
+      RELEASE: ${{ needs.checks.outputs.release }}
     steps:
       - name: Check out sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,13 +121,13 @@ jobs:
 
       - name: Verify runner architecture and version
         id: metadata
-        shell: bash
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$EXPECTED_ARCH"
           python3 Tools/distribution.py metadata --github-output "$GITHUB_OUTPUT"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
+          test "$(cat VERSION)" = "$version"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)
             test "$GITHUB_REF_NAME" = "v$version"
           fi
           xcrun swiftc --version
@@ -116,27 +146,37 @@ jobs:
         run: ./test.sh
 
       - name: Build unsigned app, ZIP and styled DMG
+        if: env.RELEASE != 'true'
         run: ./build.sh --unsigned
+
+      - name: Build the app for signing without a key
+        if: env.RELEASE == 'true'
+        run: ./build.sh --unsigned --app-only
 
       - name: Test with the pinned runtime
         run: ./test.sh
 
       - name: Verify packaged content, layout, signatures and checksums
+        if: env.RELEASE != 'true'
         env:
           ARTIFACT_STEM: ${{ steps.metadata.outputs.stem }}
         run: work/dmg-venv/bin/python3 Tools/distribution.py verify "outputs/$ARTIFACT_STEM.json" --require-dmg
 
+      - name: Prepare the exact helper manifest for signing
+        if: env.RELEASE == 'true'
+        run: python3 Tools/release_package.py prepare outputs/libvpn.app outputs/release-input
+
       - name: Confirm the build leaves sources unchanged
-        shell: bash
         run: |
           set -euo pipefail
           git diff --exit-code
           test -z "$(git ls-files --others --exclude-standard)"
 
       - name: Upload verified distribution
+        if: env.RELEASE != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.metadata.outputs.stem }}
+          name: libvpn-macos-${{ matrix.arch }}
           path: |
             outputs/${{ steps.metadata.outputs.stem }}.dmg
             outputs/${{ steps.metadata.outputs.stem }}.zip
@@ -147,8 +187,25 @@ jobs:
           compression-level: 0
           overwrite: true
 
+      - name: Upload the unsigned app
+        if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libvpn-macos-${{ matrix.arch }}-unsigned
+          path: outputs/${{ steps.metadata.outputs.stem }}.zip
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the helper manifest
+        if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libvpn-macos-${{ matrix.arch }}-manifest
+          path: outputs/release-input/manifest.json
+          if-no-files-found: error
+
       - name: Write build summary
-        if: success()
+        if: success() && env.RELEASE != 'true'
         env:
           ARTIFACT_STEM: ${{ steps.metadata.outputs.stem }}
         run: |
@@ -162,3 +219,193 @@ jobs:
               for item in data['files']:
                   summary.write('| ' + item['name'] + ' | `' + item['sha256'] + '` |\n')
           PY
+
+  sign:
+    name: Sign
+    needs: [checks, build]
+    if: needs.checks.outputs.release == 'true'
+    runs-on: macos-15
+    # No approval gate: every release run on main signs automatically.
+    # The production secret belongs only to this environment, never repo/org scope.
+    environment: release-signing
+    timeout-minutes: 10
+    steps:
+      # Only manifest data crosses from candidate runners. No candidate checkout,
+      # executable, dependency, build hook or test ever runs on this runner.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-macos-arm64-manifest
+          path: ${{ runner.temp }}/release-input/arm64
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-macos-x86_64-manifest
+          path: ${{ runner.temp }}/release-input/x86_64
+      - name: Prepare independently pinned trusted signer
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          trusted=https://raw.githubusercontent.com/hikariatama/libvpn/927a9113af69516309493118180aad690768504b
+          curl --fail --silent --show-error --location "$trusted/Tools/PackageSignature.swift" -o PackageSignature.swift
+          curl --fail --silent --show-error --location "$trusted/Resources/update-public-key.txt" -o signing-public-key.txt
+          echo 'f831ca82666f0948a1982c5b29c7a159d54a30f41db1110140a69ef68819bb90  PackageSignature.swift' | shasum -a 256 -c -
+          echo 'c18cecd509aa6f071a53a36ae37cedd1a558931def64a91adcd5efb6e8d5310d  signing-public-key.txt' | shasum -a 256 -c -
+          xcrun swiftc -O -parse-as-library PackageSignature.swift -o PackageSignature
+      - name: Sign exact manifests with the existing protected key
+        env:
+          RELEASE_KEY: ${{ secrets.FENNEC_PROTECTED_UPDATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_KEY" ]]; then
+            echo "::error::Secret FENNEC_PROTECTED_UPDATE_KEY is not set in the release-signing environment"
+            exit 1
+          fi
+          trap 'rm -f "$RUNNER_TEMP/fennec-release.key"' EXIT
+          /usr/bin/python3 -I -S -B - <<'PY'
+          # BEGIN TRUSTED MANIFEST SIGNING
+          import base64, json, os, pathlib, subprocess
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          encoded_key = os.environ.pop('RELEASE_KEY')
+          manifests = []
+          for architecture in ('arm64', 'x86_64'):
+              path = root / 'release-input' / architecture / 'manifest.json'
+              if path.stat().st_size >= 4096:
+                  raise ValueError('Manifest exceeds installed verifier bounds')
+              raw = path.read_bytes()
+              value = json.loads(raw)
+              if (set(value) != {'schemaVersion', 'build', 'sequence', 'architecture', 'sha256', 'size'}
+                      or type(value['schemaVersion']) is not int or value['schemaVersion'] != 1
+                      or value['architecture'] != architecture
+                      or type(value['sequence']) is not int or value['sequence'] <= 0
+                      or type(value['size']) is not int or not 0 < value['size'] <= 128 * 1024 * 1024
+                      or any(not isinstance(value[field], str) or len(value[field]) != 64
+                             or any(c not in '0123456789abcdef' for c in value[field]) for field in ('build', 'sha256'))
+                      or raw != (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()):
+                  raise ValueError('Invalid canonical helper manifest')
+              destination = root / 'signatures' / architecture
+              destination.mkdir(parents=True)
+              manifest = destination / 'manifest.json'
+              manifest.write_bytes(raw)
+              manifests.append(manifest)
+          key = base64.b64decode(encoded_key, validate=True)
+          if len(key) != 32:
+              raise ValueError('Invalid protected signing key')
+          key_file = root / 'fennec-release.key'
+          fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          try:
+              with os.fdopen(fd, 'wb') as output:
+                  output.write(key)
+              for manifest in manifests:
+                  signature = manifest.parent / 'signature.txt'
+                  subprocess.run([str(root / 'PackageSignature'), 'sign', str(key_file), str(manifest), str(signature)], check=True)
+                  subprocess.run([str(root / 'PackageSignature'), 'verify', str(root / 'signing-public-key.txt'), str(manifest), str(signature)], check=True)
+          finally:
+              key_file.unlink()
+          # END TRUSTED MANIFEST SIGNING
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: libvpn-signatures
+          path: ${{ runner.temp }}/signatures
+          if-no-files-found: error
+
+  package:
+    name: Package · macOS ${{ matrix.arch }}
+    needs: [checks, sign]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      FENNEC_BUILD_PYTHON: python3
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up packaging Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Verify runner architecture
+        id: metadata
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          python3 Tools/distribution.py metadata --github-output "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-macos-${{ matrix.arch }}-unsigned
+          path: work/release-unsigned
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-signatures
+          path: work/release-signatures
+      - name: Attach signature and package the unchanged helper
+        env:
+          ARTIFACT_STEM: ${{ steps.metadata.outputs.stem }}
+        run: |
+          set -euo pipefail
+          python3 Tools/release_package.py finalize \
+            "work/release-unsigned/$ARTIFACT_STEM.zip" "work/release-signatures/$EXPECTED_ARCH"
+          /usr/bin/ditto -x -k "outputs/$ARTIFACT_STEM.zip" outputs
+          ./test.sh
+          work/dmg-venv/bin/python3 Tools/distribution.py verify "outputs/$ARTIFACT_STEM.json" --require-dmg
+      - name: Upload the signed distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libvpn-macos-${{ matrix.arch }}
+          path: |
+            outputs/${{ steps.metadata.outputs.stem }}.dmg
+            outputs/${{ steps.metadata.outputs.stem }}.zip
+            outputs/${{ steps.metadata.outputs.stem }}.sha256
+            outputs/${{ steps.metadata.outputs.stem }}.json
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    name: Draft release
+    needs: [checks, package]
+    if: needs.checks.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: draft-release
+      cancel-in-progress: false
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.checks.outputs.version }}
+    steps:
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-macos-arm64
+          path: artifacts/arm64
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: libvpn-macos-x86_64
+          path: artifacts/x86_64
+      - name: Find the draft of this version
+        id: find
+        run: python3 scripts/publish-draft.py find artifacts
+      - name: Create the draft release
+        if: steps.find.outputs.action == 'create'
+        run: python3 scripts/publish-draft.py create artifacts
+      - name: Upload the assets
+        if: steps.find.outputs.action != 'none'
+        run: python3 scripts/publish-draft.py upload artifacts
+      - name: Check the draft
+        if: steps.find.outputs.action != 'none'
+        run: python3 scripts/publish-draft.py check artifacts

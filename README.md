@@ -20,7 +20,7 @@
   </tbody>
 </table>
 
-Ordinary CI uploads unsigned build artifacts. The protected signed-release workflow prepares a version draft for owner review. Published versions and existing tags cannot be replaced. Release checksums: `SHA256SUMS.txt`.
+CI uploads unsigned build artifacts for branches and pull requests. Every push to `main` signs the build and refreshes the draft release of the current version for owner review. Published versions and existing tags cannot be replaced. Release checksums: `SHA256SUMS`.
 
 
 ## Prerequisites
